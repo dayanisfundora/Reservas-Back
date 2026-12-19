@@ -77,6 +77,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::middleware('permission:gestionar_reservas')->group(function () {
             Route::post('/reservas', [ReservaController::class, 'store']);
             Route::put('/reservas/{id}', [ReservaController::class, 'update']);
+            Route::post('/reservas/{id}/mover', [ReservaController::class, 'mover']);
             Route::patch('/reservas/{id}/cancelar', [ReservaController::class, 'cancelar']);
             Route::patch('/reservas/{id}/confirmar', [ReservaController::class, 'confirmar']);
         });

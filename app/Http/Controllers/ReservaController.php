@@ -14,6 +14,7 @@ use App\Support\MovementScopeFilter;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -242,6 +243,166 @@ class ReservaController extends Controller
             'success' => true,
             'message' => 'Reserva confirmada.',
             'data' => $reserva->toSummaryArray(),
+        ]);
+    }
+
+    /**
+     * Mueve una o varias noches de una reserva a otra habitación (y casa).
+     * Las noches movidas se convierten en un registro propio; si están en medio
+     * de la estadía, la reserva se divide en hasta tres registros con los mismos datos del cliente.
+     */
+    public function mover(Request $request, int $id): JsonResponse
+    {
+        $reserva = Reserva::query()->findOrFail($id);
+
+        if ($reserva->estado === Reserva::ESTADO_CANCELADA) {
+            throw ValidationException::withMessages([
+                'estado' => ['No se puede mover una reserva cancelada.'],
+            ]);
+        }
+
+        $validated = $request->validate([
+            'habitacion_id' => ['required', 'integer', Rule::exists('habitaciones', 'id')],
+            'fecha_desde' => ['required', 'date'],
+            'fecha_hasta' => ['required', 'date', 'after_or_equal:fecha_desde'],
+            'nueva_fecha_entrada' => ['nullable', 'date'],
+        ]);
+
+        $habitacionDestino = Habitacion::query()->findOrFail((int) $validated['habitacion_id']);
+        $mismaHabitacion = (int) $habitacionDestino->id === (int) $reserva->habitacion_id;
+
+        if (! $habitacionDestino->activo && ! $mismaHabitacion) {
+            throw ValidationException::withMessages([
+                'habitacion_id' => ['La habitación seleccionada está inactiva.'],
+            ]);
+        }
+
+        $entradaActual = $reserva->fecha_entrada->copy()->startOfDay();
+        $salidaActual = $reserva->fecha_salida->copy()->startOfDay();
+
+        // Noches movidas: [desde, hasta) — fecha_hasta llega como última noche (inclusive).
+        $desde = Carbon::parse((string) $validated['fecha_desde'])->startOfDay();
+        $hasta = Carbon::parse((string) $validated['fecha_hasta'])->startOfDay()->addDay();
+
+        if ($desde->lt($entradaActual) || $hasta->gt($salidaActual)) {
+            throw ValidationException::withMessages([
+                'fecha_desde' => ['Las noches seleccionadas deben estar dentro de la estadía de la reserva.'],
+            ]);
+        }
+
+        $nochesEntre = static fn (Carbon $a, Carbon $b): int => (int) $a->diffInDays($b, false);
+        $nochesMovidas = $nochesEntre($desde, $hasta);
+
+        $nuevaEntrada = isset($validated['nueva_fecha_entrada'])
+            ? Carbon::parse((string) $validated['nueva_fecha_entrada'])->startOfDay()
+            : $desde->copy();
+        $nuevaSalida = $nuevaEntrada->copy()->addDays($nochesMovidas);
+
+        if ($mismaHabitacion && $nuevaEntrada->equalTo($desde)) {
+            throw ValidationException::withMessages([
+                'habitacion_id' => ['Elija una habitación o fecha distinta a la actual.'],
+            ]);
+        }
+
+        $sobraIzquierda = $entradaActual->lt($desde);
+        $sobraDerecha = $hasta->lt($salidaActual);
+
+        if ($mismaHabitacion) {
+            if ($sobraIzquierda && $nuevaEntrada->lt($desde) && $nuevaSalida->gt($entradaActual)) {
+                throw ValidationException::withMessages([
+                    'disponibilidad' => ['Las nuevas fechas se solapan con las noches que permanecen en la habitación.'],
+                ]);
+            }
+            if ($sobraDerecha && $nuevaEntrada->lt($salidaActual) && $nuevaSalida->gt($hasta)) {
+                throw ValidationException::withMessages([
+                    'disponibilidad' => ['Las nuevas fechas se solapan con las noches que permanecen en la habitación.'],
+                ]);
+            }
+        }
+
+        $cantidadPersonas = (int) $reserva->cantidad_personas;
+        $generosOriginales = is_array($reserva->generos) ? array_values($reserva->generos) : [];
+        if ($generosOriginales === [] && $reserva->genero) {
+            // Reserva que venía de una compartida: un género para cada persona.
+            $generosOriginales = array_fill(0, $cantidadPersonas, $reserva->genero);
+        }
+
+        $normalized = $this->normalizeGenderAndBeds($habitacionDestino, [
+            'cantidad_personas' => $cantidadPersonas,
+            'camas' => is_array($reserva->camas) ? $reserva->camas : null,
+            'generos' => $generosOriginales,
+            'genero' => $reserva->genero,
+        ]);
+
+        $this->availability->assertAvailable(
+            $habitacionDestino,
+            $nuevaEntrada,
+            $nuevaSalida,
+            $cantidadPersonas,
+            $mismaHabitacion ? $reserva->id : null,
+            $normalized['genero']
+        );
+
+        $tramoMovido = DB::transaction(function () use (
+            $reserva,
+            $habitacionDestino,
+            $normalized,
+            $desde,
+            $hasta,
+            $nuevaEntrada,
+            $nuevaSalida,
+            $entradaActual,
+            $salidaActual,
+            $sobraIzquierda,
+            $sobraDerecha,
+            $nochesEntre,
+            $nochesMovidas
+        ) {
+            // 1) Noches posteriores a las movidas: siguen en la habitación original.
+            //    Se replican antes de modificar la reserva original.
+            if ($sobraDerecha) {
+                $tramoDerecho = $reserva->replicate();
+                $tramoDerecho->fill([
+                    'fecha_entrada' => $hasta->toDateString(),
+                    'fecha_salida' => $salidaActual->toDateString(),
+                    'cantidad_noches' => $nochesEntre($hasta, $salidaActual),
+                ]);
+                $tramoDerecho->save();
+            }
+
+            // 2) Noches movidas: a la habitación y fechas destino (casa incluida).
+            //    Si hay tramo izquierdo, se crea un registro nuevo; si no, se reutiliza la reserva.
+            $tramoMovido = $sobraIzquierda ? $reserva->replicate() : $reserva;
+            $tramoMovido->fill([
+                'casa_id' => $habitacionDestino->casa_id,
+                'habitacion_id' => $habitacionDestino->id,
+                'genero' => $normalized['genero'],
+                'generos' => $normalized['generos'],
+                'camas' => $normalized['camas'],
+                'fecha_entrada' => $nuevaEntrada->toDateString(),
+                'fecha_salida' => $nuevaSalida->toDateString(),
+                'cantidad_noches' => $nochesMovidas,
+            ]);
+            $tramoMovido->save();
+
+            // 3) Noches anteriores a las movidas: la reserva original se recorta.
+            if ($sobraIzquierda) {
+                $reserva->fill([
+                    'fecha_salida' => $desde->toDateString(),
+                    'cantidad_noches' => $nochesEntre($entradaActual, $desde),
+                ]);
+                $reserva->save();
+            }
+
+            return $tramoMovido;
+        });
+
+        $tramoMovido->load(['habitacion', 'casa']);
+
+        return response()->json([
+            'success' => true,
+            'message' => sprintf('Noches movidas a %s.', $habitacionDestino->nombre),
+            'data' => $tramoMovido->toSummaryArray(),
         ]);
     }
 
